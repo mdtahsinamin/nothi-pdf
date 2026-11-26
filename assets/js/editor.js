@@ -1166,6 +1166,7 @@ import * as RT from "./rich-text.js";
     els.floatingBar.dataset.count = state.selection.size > 1 ? bnNum(state.selection.size) + "টি" : "";
     if (kind === "text") {
       els.fbFontSize.value = box.fontSize;
+      lastTextSize = box.fontSize;
       els.fbBold.classList.toggle("active", !!box.bold);
       els.fbColor.value = box.color;
       els.fbFont.value = box.fontKey || "hind";
@@ -1277,7 +1278,7 @@ import * as RT from "./rich-text.js";
       xPdf: p.x,
       yTopPdf: p.y,
       widthPdf: 240,
-      fontSize: parseFloat(els.fbFontSize.value) || 16,
+      fontSize: lastTextSize, // the last box's size -- not a selected word's size shown in the field
       bold: els.fbBold.classList.contains("active"),
       color: lastTextColor,
       fontKey: els.fbFont.value || "hind",
@@ -1291,6 +1292,7 @@ import * as RT from "./rich-text.js";
     renderBoxes();
   }
   let lastTextColor = "#1a1a1a";
+  let lastTextSize = 16;
 
   function startShapeDraw(e, x0, y0) {
     const kind = state.shapeKind;
@@ -2716,12 +2718,67 @@ import * as RT from "./rich-text.js";
     return runs;
   }
 
+  // ---- symbol fallback for export
+  // None of the embedded fonts (Hind Siliguri, Kalpurush, Tinos) has ✓ ✔ ✗ ✘ ★ ☎ ✉ ... -- the
+  // browser borrows them from a system font on screen, but in the PDF they came out as empty
+  // boxes. Every drawn/measured string is split so each character comes from the first font that
+  // actually has it: the box's own font, then the other embedded fonts, then the PDF standard
+  // ZapfDingbats (check/cross marks, stars, ...) and Symbol (arrows, math). Combining marks and
+  // format characters (Bangla vowel signs, ZWJ/ZWNJ) always stay with the character before them,
+  // so Bangla shaping is never split across fonts.
+  let fbCtx = null; // set for the duration of one export: { chain: [PDFFont], sets: Map }
+  const SYMBOL_SUBST = { "\u2705": "\u2714", "\u274C": "\u2718", "\u274E": "\u2718", "\u2714\uFE0F": "\u2714" };
+  function cleanSymbols(t) {
+    return t.replace(/[\u2705\u274C\u274E]/g, (c) => SYMBOL_SUBST[c]).replace(/[\uFE0E\uFE0F]/g, "");
+  }
+  function fontHas(font, cp) {
+    let set = fbCtx.sets.get(font);
+    if (!set) {
+      try { set = new Set(font.getCharacterSet()); } catch (err) { set = new Set(); }
+      fbCtx.sets.set(font, set);
+    }
+    return set.has(cp);
+  }
+  const ATTACHED = /[\p{M}\p{Cf}]/u;
+  function fbRuns(text, font) {
+    if (!fbCtx) return [{ text, font }];
+    const runs = [];
+    for (const ch of cleanSymbols(text)) {
+      const cp = ch.codePointAt(0);
+      const last = runs[runs.length - 1];
+      if (last && ATTACHED.test(ch)) { last.text += ch; continue; }
+      let f = font;
+      if (cp > 0x20 && !fontHas(font, cp)) f = fbCtx.chain.find((x) => x !== font && fontHas(x, cp)) || font;
+      if (last && last.font === f) last.text += ch;
+      else runs.push({ text: ch, font: f });
+    }
+    return runs;
+  }
+  function textWidth(font, text, size) {
+    let w = 0;
+    for (const r of fbRuns(text, font)) {
+      try { w += r.font.widthOfTextAtSize(r.text, size); } catch (err) { w += r.text.length * size * 0.55; }
+    }
+    return w;
+  }
+  function drawTextFB(page, text, x, y, size, font, color, faux) {
+    for (const r of fbRuns(text, font)) {
+      try {
+        page.drawText(r.text, { x, y, size, font: r.font, color });
+        if (faux) page.drawText(r.text, { x: x + size * 0.035, y, size, font: r.font, color });
+      } catch (err) {
+        console.warn("[Nothi] couldn't draw", JSON.stringify(r.text), err);
+      }
+      x += textWidth(r.font, r.text, size);
+    }
+    return x;
+  }
+
   function widthOfMixed(text, fontSize, bnFont, enFont) {
     let total = 0;
     for (const run of splitByScript(text)) {
       const f = run.bengali ? bnFont : enFont;
-      try { total += f.widthOfTextAtSize(run.text, fontSize); }
-      catch (err) { total += run.text.length * fontSize * 0.55; }
+      total += textWidth(f, run.text, fontSize);
     }
     return total;
   }
@@ -2749,11 +2806,7 @@ import * as RT from "./rich-text.js";
     for (const run of splitByScript(lineText)) {
       if (!run.text) continue;
       const f = run.bengali ? bnFont : enFont;
-      page.drawText(run.text, { x: curX, y, size: fontSize, font: f, color });
-      if (run.bengali && bnFaux) {
-        page.drawText(run.text, { x: curX + fontSize * 0.035, y, size: fontSize, font: f, color });
-      }
-      curX += f.widthOfTextAtSize(run.text, fontSize);
+      curX = drawTextFB(page, run.text, curX, y, fontSize, f, color, run.bengali && bnFaux);
     }
   }
 
@@ -2766,9 +2819,7 @@ import * as RT from "./rich-text.js";
       let cur = "";
       for (const w of words) {
         const test = cur ? cur + " " + w : w;
-        let width;
-        try { width = font.widthOfTextAtSize(test, fontSize); }
-        catch (err) { width = test.length * fontSize * 0.55; }
+        const width = textWidth(font, test, fontSize);
         if (width > maxWidth && cur) { lines.push(cur); cur = w; }
         else { cur = test; }
       }
@@ -2814,6 +2865,14 @@ import * as RT from "./rich-text.js";
         },
       };
       const pages = outDoc.getPages();
+      fbCtx = {
+        sets: new Map(),
+        chain: [
+          embeds.hind.regular, embeds.tinos.regular, embeds.kalpurush.regular,
+          await outDoc.embedFont(PDFLib.StandardFonts.ZapfDingbats),
+          await outDoc.embedFont(PDFLib.StandardFonts.Symbol),
+        ],
+      };
 
       function fontFor(b) {
         const fontDef = FONT_LIBRARY[b.fontKey] || FONT_LIBRARY.hind;
@@ -2858,9 +2917,7 @@ import * as RT from "./rich-text.js";
         const en = eff.bold ? embeds.tinos.bold : embeds.tinos.regular;
         return splitByScript(text).map((r) => ({ text: r.text, font: r.bengali ? font : en, faux: r.bengali && faux }));
       }
-      function widthOf(font, text, size) {
-        try { return font.widthOfTextAtSize(text, size); } catch (err) { return text.length * size * 0.55; }
-      }
+      function widthOf(font, text, size) { return textWidth(font, text, size); }
       function layoutRich(box) {
         return RT.layoutLines(box, box.widthPdf, (text, eff) =>
           atomPieces(box, text, eff).reduce((a, pc) => a + widthOf(pc.font, pc.text, eff.size), 0));
@@ -2898,10 +2955,7 @@ import * as RT from "./rich-text.js";
             const { r, g, b } = hexToRgb01(atom.eff.color);
             const color = PDFLib.rgb(r, g, b);
             for (const pc of atomPieces(box, atom.text, atom.eff)) {
-              if (pc.text.trim()) {
-                page.drawText(pc.text, { x, y: baseline, size: atom.eff.size, font: pc.font, color });
-                if (pc.faux) page.drawText(pc.text, { x: x + atom.eff.size * 0.035, y: baseline, size: atom.eff.size, font: pc.font, color });
-              }
+              if (pc.text.trim()) drawTextFB(page, pc.text, x, baseline, atom.eff.size, pc.font, color, pc.faux);
               x += widthOf(pc.font, pc.text, atom.eff.size);
             }
             if (perGap && atom.space && ai > firstWord) x += perGap;
@@ -3020,8 +3074,7 @@ import * as RT from "./rich-text.js";
           lines.forEach((line, i) => {
             if (!line) return;
             const ly = baseline - i * lineHeight;
-            page.drawText(line, { x: box.xPdf, y: ly, size: box.fontSize, font, color });
-            if (faux) page.drawText(line, { x: box.xPdf + fauxOffset, y: ly, size: box.fontSize, font, color });
+            drawTextFB(page, line, box.xPdf, ly, box.fontSize, font, color, faux);
           });
         }
       }
@@ -3051,6 +3104,7 @@ import * as RT from "./rich-text.js";
     } finally {
       els.btnDownload.disabled = false;
       if (label) label.textContent = original;
+      fbCtx = null;
     }
   });
 
